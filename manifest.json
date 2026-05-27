@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "高德 Key 用量助手",
+  "version": "1.4.2",
+  "description": "在高德开放平台控制台展示账号下所有 Key 的项目信息与近一天/近一周调用量，便于识别闲置 Key。",
+  "default_locale": "zh_CN",
+  "permissions": ["activeTab", "storage"],
+  "host_permissions": ["https://console.amap.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "高德 Key 用量助手",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://console.amap.com/*"],
+      "js": ["content.js"],
+      "css": ["style.css"],
+      "run_at": "document_end"
+    }
+  ]
+}

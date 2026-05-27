@@ -1,0 +1,9 @@
+# Agent workspace
+.omc/
+
+# macOS
+.DS_Store
+
+# Editor
+.vscode/
+.idea/

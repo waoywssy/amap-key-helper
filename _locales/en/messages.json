@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "Amap Key Usage Helper"
+  },
+  "extDesc": {
+    "message": "Show all Amap console keys with project info and daily/weekly usage."
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "高德 Key 用量助手"
+  },
+  "extDesc": {
+    "message": "展示高德控制台账号下所有 Key 的项目信息与调用量，便于识别闲置 Key。"
+  }
+}
