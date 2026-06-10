@@ -1,7 +1,7 @@
-/* 顶部固定状态条（收起时仍可见） */
+/* 收起时的状态条：固定在视口底部，避免遮挡高德顶部菜单 */
 #amap-helper-status-bar {
   position: fixed;
-  top: 0;
+  bottom: 0;
   left: 0;
   right: 0;
   z-index: 2147483646;
@@ -13,7 +13,7 @@
   color: #fff;
   font-size: 12px;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+  box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.15);
 }
 
 #amap-helper-status-bar .ahd-bar-brand {
@@ -173,6 +173,33 @@
   cursor: not-allowed;
 }
 
+#amap-helper-dashboard .ahd-mode-toggle {
+  border-style: dashed;
+  border-color: #91caff;
+  color: #1677ff;
+  background: #e6f4ff;
+  font-size: 13px;
+  padding: 0 12px;
+}
+
+#amap-helper-dashboard .ahd-mode-toggle:hover:not(:disabled) {
+  background: #bae0ff;
+  border-color: #1677ff;
+}
+
+#amap-helper-dashboard .ahd-btn-rescan-idle {
+  border-color: #ffd591;
+  color: #d46b08;
+  background: #fff7e6;
+  font-size: 13px;
+  padding: 0 12px;
+}
+
+#amap-helper-dashboard .ahd-btn-rescan-idle:hover:not(:disabled) {
+  background: #ffe7ba;
+  border-color: #fa8c16;
+}
+
 #amap-helper-dashboard .ahd-input {
   height: 32px;
   padding: 0 11px;
@@ -234,7 +261,7 @@
 }
 
 #amap-helper-dashboard .ahd-table-wrap {
-  max-height: 420px;
+  max-height: 504px;
   overflow: auto;
   margin: 0 8px 8px;
   border: 1px solid #f0f0f0;
@@ -265,6 +292,14 @@
   padding: 10px 12px;
   border-bottom: 1px solid #f0f0f0;
   vertical-align: top;
+  white-space: nowrap;
+}
+
+#amap-helper-dashboard .ahd-project {
+  white-space: normal;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 #amap-helper-dashboard tr:hover td { background: #fafafa; }
@@ -294,11 +329,49 @@
   cursor: help;
 }
 
+#amap-helper-dashboard .ahd-key-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 #amap-helper-dashboard .ahd-key {
   font-family: ui-monospace, Menlo, monospace;
   font-size: 11px;
   color: #666;
   word-break: break-all;
+  white-space: normal;
+  cursor: text;
+  user-select: all;
+}
+
+#amap-helper-dashboard .ahd-copy-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid #e8e8e8;
+  border-radius: 4px;
+  background: #fafafa;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0;
+  line-height: 1;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+#amap-helper-dashboard .ahd-copy-btn:hover {
+  background: #e6f4ff;
+  border-color: #91caff;
+}
+
+#amap-helper-dashboard .ahd-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 180px;
 }
 
 #amap-helper-dashboard .ahd-usage.high { font-weight: 700; color: #1677ff; }
@@ -315,6 +388,39 @@
 #amap-helper-dashboard .ahd-tag-idle { background: #fff7e6; color: #d46b08; border: 1px solid #ffd591; }
 #amap-helper-dashboard .ahd-tag-active { background: #f6ffed; color: #389e0d; border: 1px solid #b7eb8f; }
 #amap-helper-dashboard .ahd-tag-error { background: #fff2f0; color: #cf1322; border: 1px solid #ffccc7; }
+#amap-helper-dashboard .ahd-tag-pending { background: #f0f0f0; color: #8c8c8c; border: 1px solid #d9d9d9; }
+
+#amap-helper-dashboard .ahd-usage.pending { color: #bfbfbf; font-style: italic; }
+
+#amap-helper-dashboard .ahd-cell-action {
+  text-align: center;
+  white-space: nowrap;
+}
+
+#amap-helper-dashboard .ahd-row-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid #d9d9d9;
+  border-radius: 6px;
+  background: #fff;
+  cursor: pointer;
+  font-size: 14px;
+  padding: 0;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+#amap-helper-dashboard .ahd-row-refresh:hover:not(:disabled) {
+  background: #e6f4ff;
+  border-color: #91caff;
+}
+
+#amap-helper-dashboard .ahd-row-refresh:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
 
 #amap-helper-dashboard .ahd-footer,
 #amap-helper-dashboard .ahd-empty-hint {
@@ -329,7 +435,4 @@
   color: rgba(0, 0, 0, 0.45);
 }
 
-/* 给页面主体留出空间，避免被面板挡住 */
-html.amap-helper-active body {
-  padding-top: 120px !important;
-}
+

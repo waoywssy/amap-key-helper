@@ -6,8 +6,7 @@
 
   const DASHBOARD_ID = "amap-helper-dashboard";
   const STATUS_BAR_ID = "amap-helper-status-bar";
-  const BATCH_SIZE = 5;
-  const BATCH_DELAY_MS = 60;
+  const KEY_SCAN_DELAY_MS = 500;
   const INJECT_RETRY_MS = 500;
   const MAX_INJECT_RETRIES = 60;
 
@@ -52,11 +51,29 @@
   /** 行状态（用于筛选与展示，勿与 Key 锁定状态混淆） */
   const ROW_STATUS = {
     all: "全部状态",
+    pending: "待扫描",
     active: "使用中",
     idle: "闲置",
     error: "拉取失败",
     partial: "部分失败",
   };
+
+  /** 访问限制错误，检测到后立即暂停扫描 */
+  class RateLimitError extends Error {
+    constructor(message) {
+      super(message);
+      this.name = "RateLimitError";
+    }
+  }
+
+  const RATE_LIMIT_PATTERN = /HTTP 429|限制访问|频率限制|访问过于频繁|请求过快|rate.?limit|too many request|访问受限|操作过于频繁/i;
+
+  /**
+   * 高德/阿里 mtop 反爬「拒绝服务 / 人机验证」响应特征。
+   * 示例：{ ret: ["FAIL_SYS_USER_VALIDATE", "RGV587_ERROR::SM::哎哟喂,被挤爆啦,请稍后重试"], data: { url: "...punish?x5secdata=..." } }
+   * 检测到后必须立即中断扫描，提示用户稍后再试 / 完成验证。
+   */
+  const ANTIBOT_PATTERN = /FAIL_SYS_USER_VALIDATE|RGV587|_____tmd_____|哎哟喂|被挤爆|punish|x5secdata|x5step|滑块|人机验证|captcha/i;
 
   let state = {
     rows: [],
@@ -72,6 +89,10 @@
     progressTotal: 0,
     debugInfo: "",
     minimized: false,
+    /** 扫描模式："batch" 全部扫完再显示 | "stream" 逐条刷新显示 */
+    scanMode: "batch",
+    /** 正在单独刷新中的 key 集合 */
+    refreshingKeys: new Set(),
   };
 
   function isConsolePage() {
@@ -146,6 +167,10 @@
 
   function isApiSuccess(json) {
     if (!json || typeof json !== "object") return true;
+    // 阿里 mtop 格式：ret 为数组，成功项以 "SUCCESS" 开头
+    if (Array.isArray(json.ret) && json.ret.length) {
+      return json.ret.some((r) => /^SUCCESS/i.test(String(r)));
+    }
     if (json.success === false) return false;
     const code = json.code ?? json.errcode ?? json.status ?? json.errCode;
     if (code === undefined || code === null || code === "") return true;
@@ -156,6 +181,12 @@
   }
 
   function apiErrorMessage(json) {
+    // 优先解析 mtop ret 中形如 "RGV587_ERROR::SM::哎哟喂..." 的可读信息
+    if (json && Array.isArray(json.ret) && json.ret.length) {
+      const item = json.ret.find((r) => /::/.test(String(r))) || json.ret[0];
+      const parts = String(item).split("::");
+      return parts[parts.length - 1] || String(item);
+    }
     return (
       json?.message ??
       json?.msg ??
@@ -163,6 +194,32 @@
       json?.error ??
       `接口返回错误码：${json?.code ?? "未知"}`
     );
+  }
+
+  /**
+   * 检测反爬「拒绝服务 / 人机验证」响应。
+   * 命中返回可读提示文本，否则返回空字符串。
+   */
+  function detectAntiBot(json, rawText) {
+    const parts = [];
+    if (json && typeof json === "object") {
+      if (Array.isArray(json.ret)) parts.push(json.ret.join(" "));
+      const url = json?.data?.url;
+      if (typeof url === "string") parts.push(url);
+    }
+    if (typeof rawText === "string") parts.push(rawText.slice(0, 800));
+    const haystack = parts.join(" ");
+    if (!ANTIBOT_PATTERN.test(haystack)) return "";
+
+    let msg = "";
+    if (json && Array.isArray(json.ret)) {
+      const item = json.ret.find((r) => /::/.test(String(r)));
+      if (item) {
+        const segs = String(item).split("::");
+        msg = segs[segs.length - 1];
+      }
+    }
+    return msg || "高德接口触发人机验证 / 访问限制";
   }
 
   function pickAppFields(app) {
@@ -357,7 +414,7 @@
   }
 
   function countRowsByStatus(rows) {
-    const c = { active: 0, idle: 0, error: 0, partial: 0 };
+    const c = { pending: 0, active: 0, idle: 0, error: 0, partial: 0 };
     for (const r of rows) {
       if (c[r.rowStatus] !== undefined) c[r.rowStatus]++;
     }
@@ -393,8 +450,9 @@
           if (points > 0 || count > 0) return hit;
           if (!best) best = hit;
         } catch (e) {
+          if (e instanceof RateLimitError) throw e;
           lastError = e;
-          if (retry < 2) await sleep(180 * (retry + 1));
+          if (retry < 2) await sleep(500 * (retry + 1));
         }
       }
     }
@@ -429,22 +487,34 @@
             `接口返回非 JSON（HTTP ${res.status}），可能未登录或会话失效`
           );
         }
+        // 反爬「拒绝服务 / 人机验证」：立即中断，不再重试
+        const antibot = detectAntiBot(json, text);
+        if (antibot) {
+          throw new RateLimitError(antibot);
+        }
         if (!res.ok) {
-          throw new Error(
-            `HTTP ${res.status}：${apiErrorMessage(json) || res.statusText}`
-          );
+          const errMsg = `HTTP ${res.status}：${apiErrorMessage(json) || res.statusText}`;
+          if (res.status === 429 || RATE_LIMIT_PATTERN.test(errMsg)) {
+            throw new RateLimitError(errMsg);
+          }
+          throw new Error(errMsg);
         }
         if (!isApiSuccess(json)) {
-          throw new Error(apiErrorMessage(json));
+          const errMsg = apiErrorMessage(json);
+          if (RATE_LIMIT_PATTERN.test(errMsg)) {
+            throw new RateLimitError(errMsg);
+          }
+          throw new Error(errMsg);
         }
         return json;
       } catch (e) {
+        if (e instanceof RateLimitError) throw e;
         lastError = e;
         const msg = e.message || "";
         const retriable =
-          /HTTP 429|HTTP 5\d\d|非 JSON|会话失效/i.test(msg) || attempt < 2;
+          /HTTP 5\d\d|非 JSON|会话失效/i.test(msg) || attempt < 2;
         if (retriable && attempt < 2) {
-          await sleep(220 * (attempt + 1));
+          await sleep(500 * (attempt + 1));
           continue;
         }
         throw e;
@@ -462,18 +532,12 @@
     return new Promise((r) => setTimeout(r, ms));
   }
 
-  async function runBatched(items, worker, onProgress) {
+  async function runSequential(items, worker, onProgress) {
     const results = new Array(items.length);
-    for (let i = 0; i < items.length; i += BATCH_SIZE) {
-      const batch = items.slice(i, i + BATCH_SIZE);
-      const batchResults = await Promise.all(
-        batch.map((item, j) => worker(item, i + j))
-      );
-      batchResults.forEach((r, j) => {
-        results[i + j] = r;
-      });
-      onProgress(Math.min(i + BATCH_SIZE, items.length), items.length);
-      if (i + BATCH_SIZE < items.length) await sleep(BATCH_DELAY_MS);
+    for (let i = 0; i < items.length; i++) {
+      results[i] = await worker(items[i], i);
+      onProgress(i + 1, items.length);
+      if (i + 1 < items.length) await sleep(KEY_SCAN_DELAY_MS);
     }
     return results;
   }
@@ -586,6 +650,7 @@
   function renderStatusTag(r) {
     const tip = [r.fetchError, r.fetchNote].filter(Boolean).join("；");
     const cfg = {
+      pending: ["待扫描", "ahd-tag-pending"],
       active: ["使用中", "ahd-tag-active"],
       idle: ["闲置", "ahd-tag-idle"],
       error: ["拉取失败", "ahd-tag-error"],
@@ -597,7 +662,7 @@
 
   function renderTableBody(rows) {
     if (!rows.length) {
-      return `<tr><td colspan="8" class="ahd-empty-cell">没有符合筛选条件的数据</td></tr>`;
+      return `<tr><td colspan="9" class="ahd-empty-cell">没有符合筛选条件的数据</td></tr>`;
     }
     return rows
       .map((r) => {
@@ -624,23 +689,72 @@
               : r.rowStatus === "partial"
                 ? "ahd-row-partial"
                 : "";
+        const isRefreshing = state.refreshingKeys.has(r.key);
+        const refreshBtn = `<button type="button" class="ahd-row-refresh" data-key="${escapeHtml(r.key)}" title="刷新此 Key 的用量" ${isRefreshing ? "disabled" : ""}>${isRefreshing ? "⏳" : "🔄"}</button>`;
         return `<tr class="${rowCls}">
-          <td><div class="ahd-name">${escapeHtml(r.name)}</div><div class="ahd-key">${escapeHtml(r.key)}</div></td>
+          <td><div class="ahd-name">${escapeHtml(r.name)}</div><div class="ahd-key-row"><span class="ahd-key" title="${escapeHtml(r.key)}">${escapeHtml(r.key)}</span><button type="button" class="ahd-copy-btn" data-copy="${escapeHtml(r.key)}" title="复制 Key">📋</button></div></td>
           <td class="ahd-project" title="${escapeHtml(projectDetail)}">${escapeHtml(projectDetail)}</td>
-          <td class="ahd-usage ${r.usageDay > 0 ? "high" : "zero"}">${formatNumber(r.usageDay)}${r.dayError ? '<span class="ahd-err-mark" title="'+escapeHtml(r.dayError)+'">!</span>' : ""}</td>
-          <td class="ahd-usage ${r.usageWeek > 0 ? "high" : "zero"}">${formatNumber(r.usageWeek)}${r.weekError ? '<span class="ahd-err-mark" title="'+escapeHtml(r.weekError)+'">!</span>' : ""}</td>
+          <td class="ahd-usage ${r.rowStatus === "pending" ? "pending" : r.usageDay > 0 ? "high" : "zero"}">${r.rowStatus === "pending" ? "—" : formatNumber(r.usageDay)}${r.dayError ? '<span class="ahd-err-mark" title="'+escapeHtml(r.dayError)+'">!</span>' : ""}</td>
+          <td class="ahd-usage ${r.rowStatus === "pending" ? "pending" : r.usageWeek > 0 ? "high" : "zero"}">${r.rowStatus === "pending" ? "—" : formatNumber(r.usageWeek)}${r.weekError ? '<span class="ahd-err-mark" title="'+escapeHtml(r.weekError)+'">!</span>' : ""}</td>
           <td>${statusTag}${note}</td>
           <td>${escapeHtml(r.platform || r.keyType || "—")}</td>
           <td>${escapeHtml(r.status || "—")}</td>
           <td>${escapeHtml(r.createTime || "—")}</td>
+          <td class="ahd-cell-action">${refreshBtn}</td>
         </tr>`;
       })
       .join("");
   }
 
+  async function refreshSingleKey(keyHash) {
+    const idx = state.rows.findIndex((r) => r.key === keyHash);
+    if (idx === -1) return;
+    if (state.refreshingKeys.has(keyHash)) return;
+
+    state.refreshingKeys.add(keyHash);
+    renderDashboard();
+
+    try {
+      const item = state.rows[idx];
+      const day = await fetchKeyUsage(item.key, "day", item);
+      await sleep(200);
+      const week = await fetchKeyUsage(item.key, "week", item);
+      const dayError = day.error || "";
+      const weekError = week.error || "";
+
+      const updated = {
+        ...item,
+        usageDay: day.ok ? day.count : 0,
+        usageWeek: week.ok ? week.count : 0,
+        dayError,
+        weekError,
+        fetchError: [dayError, weekError].filter(Boolean).join("；"),
+        fetchNote: "",
+      };
+      updated.isIdle = updated.usageDay === 0 && updated.usageWeek === 0 && !dayError && !weekError;
+      updated.rowStatus = computeRowStatus(updated);
+      state.rows[idx] = updated;
+    } catch (e) {
+      if (e instanceof RateLimitError) {
+        setPhase("error", `⚠️ 高德触发访问限制 / 人机验证，已中断本次刷新。请在控制台页面手动刷新并完成验证，稍后再试。\n${e.message}`);
+      } else {
+        console.error("[高德Key助手] 单条刷新失败", keyHash, e);
+      }
+    } finally {
+      state.refreshingKeys.delete(keyHash);
+      renderDashboard();
+    }
+  }
+
   function renderDashboard() {
     if (!isConsolePage()) return;
     const root = ensurePanel();
+    // 保存表格滚动位置和搜索框焦点状态
+    const tableWrap = root.querySelector(".ahd-table-wrap");
+    const savedScrollTop = tableWrap ? tableWrap.scrollTop : 0;
+    const searchEl = root.querySelector("#ahd-search");
+    const searchHadFocus = searchEl && document.activeElement === searchEl;
+    const searchCursor = searchHadFocus ? searchEl.selectionStart : null;
     root.style.display = state.minimized ? "none" : "block";
     renderStatusBar();
 
@@ -674,6 +788,7 @@
       tableBlock = `
         <div class="ahd-stats">
           <div class="ahd-stat"><div class="ahd-stat-label">Key 总数</div><div class="ahd-stat-value">${total}</div></div>
+          ${statusCounts.pending ? `<div class="ahd-stat"><div class="ahd-stat-label">待扫描</div><div class="ahd-stat-value">${statusCounts.pending}</div></div>` : ""}
           <div class="ahd-stat"><div class="ahd-stat-label">使用中</div><div class="ahd-stat-value ok">${statusCounts.active}</div></div>
           <div class="ahd-stat"><div class="ahd-stat-label">闲置</div><div class="ahd-stat-value ${statusCounts.idle ? "warn" : "ok"}">${statusCounts.idle}</div></div>
           <div class="ahd-stat"><div class="ahd-stat-label">拉取失败</div><div class="ahd-stat-value ${statusCounts.error ? "danger" : "ok"}">${statusCounts.error}</div></div>
@@ -695,15 +810,21 @@
                 <th data-sort="platform" class="${sortedClass("platform")}">绑定平台</th>
                 <th data-sort="status" class="${sortedClass("status")}">Key 状态</th>
                 <th data-sort="createTime" class="${sortedClass("createTime")}">创建时间</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>${renderTableBody(filtered)}</tbody>
           </table>
         </div>
-        <div class="ahd-footer">当前显示 ${filtered.length} / ${total} 条 · 上次扫描：${escapeHtml(timeStr)} · 近一天 x1/t1 · 近一周 x2/t2 · pid：安卓10301 iOS10302 Web服务10100 JS10200 小程序10500</div>`;
+        <div class="ahd-footer">当前显示 <span id="ahd-shown-count">${filtered.length}</span> / ${total} 条 · 上次扫描：${escapeHtml(timeStr)} · 近一天 x1/t1 · 近一周 x2/t2 · pid：安卓10301 iOS10302 Web服务10100 JS10200 小程序10500</div>`;
     } else if (!state.loading && state.phase !== "waiting" && state.phase !== "injecting") {
       tableBlock = `<div class="ahd-empty-hint">扫描结束后，所有 Key 与流量数据会显示在上方的表格中。</div>`;
     }
+
+    const modeLabel = state.scanMode === "stream" ? "逐条显示" : "整批显示";
+    const modeTitle = state.scanMode === "stream"
+      ? "逐条模式：每查完一个 Key 立即显示该行结果"
+      : "整批模式：全部 Key 扫描完毕后统一显示";
 
     root.innerHTML = `
       ${phaseBannerHtml()}
@@ -713,29 +834,67 @@
           <p class="ahd-subtitle">本面板固定在页面顶部，汇总账号下全部 Key 的项目信息与调用量</p>
         </div>
         <div class="ahd-actions">
+          <button type="button" class="ahd-btn ahd-mode-toggle" id="ahd-mode" title="${modeTitle}" ${state.loading ? "disabled" : ""}>${modeLabel}</button>
           <button type="button" class="ahd-btn ahd-btn-primary" id="ahd-refresh" ${state.loading ? "disabled" : ""}>${state.loading ? "扫描进行中…" : "开始 / 重新扫描"}</button>
+          <button type="button" class="ahd-btn ahd-btn-rescan-idle" id="ahd-rescan-idle" title="重新扫描状态为闲置或拉取失败的 Key" ${!total || state.loading || !(statusCounts.idle + statusCounts.error + statusCounts.partial) ? "disabled" : ""}>重新扫描闲置/失败 (${statusCounts.idle + statusCounts.error + statusCounts.partial})</button>
           <button type="button" class="ahd-btn" id="ahd-export" ${!total || state.loading ? "disabled" : ""}>导出表格（CSV）</button>
         </div>
       </div>
       ${tableBlock}`;
 
     bindEvents(root);
+
+    // 恢复表格滚动位置
+    const newTableWrap = root.querySelector(".ahd-table-wrap");
+    if (newTableWrap && savedScrollTop) {
+      newTableWrap.scrollTop = savedScrollTop;
+    }
+    // 恢复搜索框焦点和光标位置
+    if (searchHadFocus) {
+      const newSearch = root.querySelector("#ahd-search");
+      if (newSearch) {
+        newSearch.focus();
+        if (searchCursor !== null) {
+          newSearch.setSelectionRange(searchCursor, searchCursor);
+        }
+      }
+    }
+  }
+
+  /**
+   * 仅更新表格内容（行 + 显示计数），不重建整个面板。
+   * 用于搜索/筛选，避免重建 DOM 导致搜索框失焦。
+   */
+  function updateTableView() {
+    const root = document.getElementById(DASHBOARD_ID);
+    if (!root) return;
+    const tbody = root.querySelector("tbody");
+    if (!tbody) return;
+    const filtered = getFilteredRows();
+    tbody.innerHTML = renderTableBody(filtered);
+    const cnt = root.querySelector("#ahd-shown-count");
+    if (cnt) cnt.textContent = String(filtered.length);
   }
 
   function bindEvents(root) {
     root.querySelector("#ahd-refresh")?.addEventListener("click", () => startScan());
+    root.querySelector("#ahd-rescan-idle")?.addEventListener("click", () => rescanIdleKeys());
     root.querySelector("#ahd-export")?.addEventListener("click", exportCsv);
+    root.querySelector("#ahd-mode")?.addEventListener("click", () => {
+      state.scanMode = state.scanMode === "stream" ? "batch" : "stream";
+      renderDashboard();
+    });
     root.querySelector("#ahd-toggle-min")?.addEventListener("click", () => {
       state.minimized = !state.minimized;
       renderDashboard();
     });
     root.querySelector("#ahd-search")?.addEventListener("input", (e) => {
       state.filterText = e.target.value;
-      renderDashboard();
+      updateTableView();
     });
     root.querySelector("#ahd-status-filter")?.addEventListener("change", (e) => {
       state.statusFilter = e.target.value;
-      renderDashboard();
+      updateTableView();
     });
     root.querySelectorAll("th[data-sort]").forEach((th) => {
       th.addEventListener("click", () => {
@@ -747,6 +906,26 @@
         }
         renderDashboard();
       });
+    });
+    // 单条刷新 + 复制：通过事件委托绑定在 tbody 上
+    root.querySelector("tbody")?.addEventListener("click", (e) => {
+      const refreshBtn = e.target.closest(".ahd-row-refresh");
+      if (refreshBtn) {
+        const keyHash = refreshBtn.getAttribute("data-key");
+        if (keyHash) refreshSingleKey(keyHash);
+        return;
+      }
+      const copyBtn = e.target.closest(".ahd-copy-btn");
+      if (copyBtn) {
+        const text = copyBtn.getAttribute("data-copy");
+        if (text) {
+          navigator.clipboard.writeText(text).then(() => {
+            const orig = copyBtn.textContent;
+            copyBtn.textContent = "✅";
+            setTimeout(() => { copyBtn.textContent = orig; }, 1200);
+          }).catch(() => {});
+        }
+      }
     });
   }
 
@@ -774,6 +953,42 @@
     URL.revokeObjectURL(a.href);
   }
 
+  /** 加载 Key 列表基本信息（不获取用量） */
+  async function loadKeyListOnly() {
+    if (!isConsolePage() || state.loading) return;
+
+    state.loading = true;
+    setPhase("fetching_list", "正在加载 Key 列表…");
+
+    try {
+      const keys = await fetchKeyList();
+      if (!keys.length) {
+        setPhase("empty", "账号下未找到任何 Key，请确认登录的是正确账号");
+        return;
+      }
+      state.rows = keys.map((item) => ({
+        ...item,
+        usageDay: 0,
+        usageWeek: 0,
+        dayError: "",
+        weekError: "",
+        fetchError: "",
+        fetchNote: "",
+        isIdle: false,
+        rowStatus: "pending",
+      }));
+      setPhase("idle", `已加载 ${keys.length} 个 Key 的基本信息。点击「开始 / 重新扫描」获取用量数据。`);
+    } catch (e) {
+      console.error("[高德Key助手] 加载列表失败", e);
+      setPhase("error", e.message || String(e));
+    } finally {
+      state.loading = false;
+      persistStatus();
+      updateBadge();
+      renderDashboard();
+    }
+  }
+
   async function startScan() {
     if (!isConsolePage()) {
       setPhase("error", "当前页面不是高德控制台，请先打开 console.amap.com");
@@ -783,29 +998,70 @@
 
     state.loading = true;
     state.error = null;
-    state.rows = [];
-    setPhase("fetching_list", "正在请求 Key 列表，请稍候…");
 
-    try {
-      const keys = await fetchKeyList();
+    // 如果已经加载过 Key 列表，复用已有数据；否则重新拉取
+    let keys;
+    if (state.rows.length > 0) {
+      keys = state.rows.map((r) => ({
+        key: r.key,
+        name: r.name,
+        keyType: r.keyType,
+        typeCode: r.typeCode,
+        platform: r.platform,
+        status: r.status,
+        locked: r.locked,
+        securityCode: r.securityCode,
+        createTime: r.createTime,
+        appId: r.appId,
+        appName: r.appName,
+        appType: r.appType,
+        appStatus: r.appStatus,
+        remark: r.remark,
+        industryId: r.industryId,
+      }));
+    } else {
+      setPhase("fetching_list", "正在请求 Key 列表，请稍候…");
+      try {
+        keys = await fetchKeyList();
+      } catch (e) {
+        state.loading = false;
+        setPhase("error", e.message || String(e));
+        return;
+      }
       if (!keys.length) {
+        state.loading = false;
         setPhase("empty", "账号下未找到任何 Key，请确认登录的是正确账号");
         return;
       }
+    }
 
-      state.progressTotal = keys.length;
-      state.progressDone = 0;
-      setPhase("scanning", `已获取 ${keys.length} 个 Key，正在逐个查询流量…`, {
-        progressDone: 0,
-        progressTotal: keys.length,
-      });
+    state.progressTotal = keys.length;
+    state.progressDone = 0;
+    setPhase("scanning", `已获取 ${keys.length} 个 Key，正在逐个查询流量…`, {
+      progressDone: 0,
+      progressTotal: keys.length,
+    });
 
-      state.rows = await runBatched(
-        keys,
-        async (item) => {
-          const day = await fetchKeyUsage(item.key, "day", item);
-          await sleep(50);
-          const week = await fetchKeyUsage(item.key, "week", item);
+    try {
+      const isStream = state.scanMode === "stream";
+
+      if (isStream) {
+        // 逐条模式：每查完一个 Key 立即追加到 rows 并渲染
+        state.rows = [];
+        for (let i = 0; i < keys.length; i++) {
+          const item = keys[i];
+          let day, week;
+          try {
+            day = await fetchKeyUsage(item.key, "day", item);
+            await sleep(200);
+            week = await fetchKeyUsage(item.key, "week", item);
+          } catch (e) {
+            if (e instanceof RateLimitError) {
+              setPhase("error", `⚠️ 高德触发访问限制 / 人机验证，扫描已中断（已完成 ${i}/${keys.length}）。请在控制台页面手动刷新并完成验证，稍后再重新扫描。\n${e.message}`);
+              return;
+            }
+            throw e;
+          }
           const dayError = day.error || "";
           const weekError = week.error || "";
           const row = {
@@ -821,17 +1077,60 @@
           };
           row.isIdle = row.usageDay === 0 && row.usageWeek === 0 && !dayError && !weekError;
           row.rowStatus = computeRowStatus(row);
-          return row;
-        },
-        (done, total) => {
-          state.progressDone = done;
-          state.progressTotal = total;
-          setPhase("scanning", `正在扫描：第 ${done} / ${total} 个 Key…`, {
-            progressDone: done,
-            progressTotal: total,
+          state.rows.push(row);
+          state.progressDone = i + 1;
+          state.progressTotal = keys.length;
+          setPhase("scanning", `正在扫描：第 ${i + 1} / ${keys.length} 个 Key…`, {
+            progressDone: i + 1,
+            progressTotal: keys.length,
           });
+          if (i + 1 < keys.length) await sleep(KEY_SCAN_DELAY_MS);
         }
-      );
+      } else {
+        // 整批模式：全部扫完再统一显示
+        const batchResults = [];
+        for (let i = 0; i < keys.length; i++) {
+          const item = keys[i];
+          let day, week;
+          try {
+            day = await fetchKeyUsage(item.key, "day", item);
+            await sleep(200);
+            week = await fetchKeyUsage(item.key, "week", item);
+          } catch (e) {
+            if (e instanceof RateLimitError) {
+              // 把已经扫完的结果保留
+              state.rows = batchResults;
+              setPhase("error", `⚠️ 高德触发访问限制 / 人机验证，扫描已中断（已完成 ${i}/${keys.length}）。请在控制台页面手动刷新并完成验证，稍后再重新扫描。\n${e.message}`);
+              return;
+            }
+            throw e;
+          }
+          const dayError = day.error || "";
+          const weekError = week.error || "";
+          const row = {
+            ...item,
+            usageDay: day.ok ? day.count : 0,
+            usageWeek: week.ok ? week.count : 0,
+            dayError,
+            weekError,
+            fetchError: [dayError, weekError].filter(Boolean).join("；"),
+            fetchNote: "",
+            isIdle: false,
+            rowStatus: "idle",
+          };
+          row.isIdle = row.usageDay === 0 && row.usageWeek === 0 && !dayError && !weekError;
+          row.rowStatus = computeRowStatus(row);
+          batchResults.push(row);
+          state.progressDone = i + 1;
+          state.progressTotal = keys.length;
+          setPhase("scanning", `正在扫描：第 ${i + 1} / ${keys.length} 个 Key…`, {
+            progressDone: i + 1,
+            progressTotal: keys.length,
+          });
+          if (i + 1 < keys.length) await sleep(KEY_SCAN_DELAY_MS);
+        }
+        state.rows = batchResults;
+      }
 
       state.lastScanAt = Date.now();
       const sc = countRowsByStatus(state.rows);
@@ -839,8 +1138,83 @@
         "success",
         `扫描完成：共 ${state.rows.length} 个 Key · 使用中 ${sc.active} · 闲置 ${sc.idle} · 拉取失败 ${sc.error} · 部分失败 ${sc.partial}`
       );
-    } catch (e) {
+    } catch(e) {
       console.error("[高德Key助手]", e);
+      setPhase("error", e.message || String(e));
+    } finally {
+      state.loading = false;
+      persistStatus();
+      updateBadge();
+      renderDashboard();
+    }
+  }
+
+  /** 重新扫描闲置/失败的 Key（原地更新） */
+  async function rescanIdleKeys() {
+    if (!isConsolePage() || state.loading || !state.rows.length) return;
+
+    const targetStatuses = new Set(["idle", "error", "partial"]);
+    const indices = [];
+    for (let i = 0; i < state.rows.length; i++) {
+      if (targetStatuses.has(state.rows[i].rowStatus)) indices.push(i);
+    }
+    if (!indices.length) return;
+
+    state.loading = true;
+    state.progressDone = 0;
+    state.progressTotal = indices.length;
+    setPhase("scanning", `正在重新扫描 ${indices.length} 个闲置/失败 Key…`, {
+      progressDone: 0,
+      progressTotal: indices.length,
+    });
+
+    try {
+      for (let n = 0; n < indices.length; n++) {
+        const idx = indices[n];
+        const item = state.rows[idx];
+        let day, week;
+        try {
+          day = await fetchKeyUsage(item.key, "day", item);
+          await sleep(200);
+          week = await fetchKeyUsage(item.key, "week", item);
+        } catch (e) {
+          if (e instanceof RateLimitError) {
+            setPhase("error", `⚠️ 高德触发访问限制 / 人机验证，重新扫描已中断（已完成 ${n}/${indices.length}）。请在控制台页面手动刷新并完成验证，稍后再重新扫描。\n${e.message}`);
+            return;
+          }
+          throw e;
+        }
+        const dayError = day.error || "";
+        const weekError = week.error || "";
+        const updated = {
+          ...item,
+          usageDay: day.ok ? day.count : 0,
+          usageWeek: week.ok ? week.count : 0,
+          dayError,
+          weekError,
+          fetchError: [dayError, weekError].filter(Boolean).join("；"),
+          fetchNote: "",
+        };
+        updated.isIdle = updated.usageDay === 0 && updated.usageWeek === 0 && !dayError && !weekError;
+        updated.rowStatus = computeRowStatus(updated);
+        state.rows[idx] = updated;
+
+        state.progressDone = n + 1;
+        setPhase("scanning", `重新扫描闲置/失败：第 ${n + 1} / ${indices.length} 个…`, {
+          progressDone: n + 1,
+          progressTotal: indices.length,
+        });
+        if (n + 1 < indices.length) await sleep(KEY_SCAN_DELAY_MS);
+      }
+
+      state.lastScanAt = Date.now();
+      const sc = countRowsByStatus(state.rows);
+      setPhase(
+        "success",
+        `重新扫描完成：共 ${state.rows.length} 个 Key · 使用中 ${sc.active} · 闲置 ${sc.idle} · 拉取失败 ${sc.error} · 部分失败 ${sc.partial}`
+      );
+    } catch (e) {
+      console.error("[高德Key助手] 重新扫描失败", e);
       setPhase("error", e.message || String(e));
     } finally {
       state.loading = false;
@@ -864,12 +1238,8 @@
     ensurePanel();
 
     if (retries === 0) {
-      setPhase("idle", "面板已就绪。点击「开始 / 重新扫描」或等待自动扫描。");
-      setTimeout(() => {
-        if (!state.loading && !state.rows.length && state.phase === "idle") {
-          startScan();
-        }
-      }, 1200);
+      setPhase("idle", "面板已就绪，正在加载 Key 列表…");
+      loadKeyListOnly();
     }
   }
 
